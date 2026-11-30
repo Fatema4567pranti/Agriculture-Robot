@@ -1,0 +1,517 @@
+#include <Arduino.h>
+#include <DHT.h>
+#include <esp_arduino_version.h>
+
+// ESP32 DevKit / WROOM-32
+constexpr int ENA=25, IN1=26, IN2=27, IN3=18, IN4=19, ENB=33;
+constexpr int SOIL=34, DHT_PIN=23, TRIG=21, ECHO=22, RELAY=32, BUTTON=13, buzzer=4;
+
+constexpr bool LEFT_REVERSED=false, RIGHT_REVERSED=false;
+constexpr bool REVERSE_AFTER_TURN=true;
+
+constexpr int DRIVE_PWM=105, TURN_PWM=145, EXIT_PWM=125;
+constexpr int RIGHT_FORWARD_TRIM=10;
+
+constexpr uint32_t BOOT_MS=15000, OBSTACLE_WAIT_MS=10000;
+constexpr uint32_t DEPARTURE_MS=5000, TURN_180_MS=1500, EXIT_MS=3000;
+constexpr uint32_t MAX_PUMP_MS=20000, WET_CONFIRM_MS=1500;
+
+constexpr float OBSTACLE_CM=15, CLEAR_CM=20;
+
+// Replace these with actual dry and wet soil readings.
+constexpr int SOIL_DRY_RAW=4095, SOIL_WET_RAW=900;
+constexpr int DRY_PERCENT=35, WET_PERCENT=65;
+
+enum State {
+  BOOT_WAIT, MOVING, OBSTACLE_WAIT, WAIT_SOIL, SOIL_SETTLE,
+  WATERING, DEPARTURE_WAIT, TURNING, TURN_SETTLE, EXIT_MOVE,
+  STOPPED, FAULT
+};
+
+State state=BOOT_WAIT;
+
+uint32_t stateSince=0, lastSoil=0, lastDistance=0;
+uint32_t lastDht=0, lastLog=0;
+uint32_t lastEcho=0, clearSince=0, wetSince=0, buttonChanged=0;
+
+bool clearTiming=false, wetTiming=false;
+bool pump=false, pwmReady=false;
+bool buttonRaw=HIGH, buttonStable=HIGH;
+bool soilValid=false, haveEcho=false;
+
+int soilRaw=0, moisture=0, soilCount=0;
+int leftCommand=0, rightCommand=0;
+
+float distanceCm=-1, temperature=NAN, humidity=NAN;
+
+DHT dht(DHT_PIN, DHT11);
+
+
+const char* stateName() {
+  switch(state) {
+    case BOOT_WAIT: return "BOOT_WAIT";
+    case MOVING: return "MOVING";
+    case OBSTACLE_WAIT: return "OBSTACLE_WAIT";
+    case WAIT_SOIL: return "WAIT_SOIL";
+    case SOIL_SETTLE: return "SOIL_SETTLE";
+    case WATERING: return "WATERING";
+    case DEPARTURE_WAIT: return "DEPARTURE_WAIT";
+    case TURNING: return "TURNING";
+    case TURN_SETTLE: return "TURN_SETTLE";
+    case EXIT_MOVE: return "EXIT_MOVE";
+    case STOPPED: return "STOPPED";
+    default: return "FAULT";
+  }
+}
+
+
+void pwmWrite(int pin, int duty) {
+  if(!pwmReady) return;
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  ledcWrite(pin, duty);
+#else
+  ledcWrite(pin==ENA ? 0 : 1, duty);
+#endif
+}
+
+
+void wheel(int enable, int a, int b, int value, bool reversed) {
+  if(reversed) value=-value;
+
+  pwmWrite(enable,0);
+
+  digitalWrite(a,value>0);
+  digitalWrite(b,value<0);
+
+  pwmWrite(enable,abs(value));
+}
+
+
+void motors(int left, int right) {
+  if(left==leftCommand && right==rightCommand) return;
+
+  leftCommand=left;
+  rightCommand=right;
+
+  wheel(ENA,IN1,IN2,left,LEFT_REVERSED);
+  wheel(ENB,IN3,IN4,right,RIGHT_REVERSED);
+}
+
+
+void setPump(bool on) {
+  digitalWrite(RELAY,on ? HIGH : LOW);
+
+  if(pump!=on) {
+    Serial.printf("[%lu] PUMP %s\n",millis(),on ? "ON" : "OFF");
+  }
+
+  pump=on;
+}
+
+
+void enter(State next, const char* reason) {
+  motors(0,0);
+  setPump(false);
+
+  state=next;
+  stateSince=millis();
+  wetTiming=false;
+
+  Serial.printf("[%lu] STATE %s: %s\n",
+                stateSince,stateName(),reason);
+
+  if(next==MOVING) {
+    motors(DRIVE_PWM-RIGHT_FORWARD_TRIM,DRIVE_PWM);
+  }
+
+  if(next==WATERING) {
+    setPump(true);
+  }
+
+  if(next==TURNING) {
+    motors(TURN_PWM,-TURN_PWM);
+  }
+
+  if(next==EXIT_MOVE) {
+    int speed=REVERSE_AFTER_TURN ? -EXIT_PWM : EXIT_PWM;
+    motors(speed,speed);
+  }
+}
+
+
+bool echoFresh() {
+  return haveEcho && millis()-lastEcho<=400;
+}
+
+
+bool pathClear() {
+  return echoFresh() && distanceCm>=CLEAR_CM;
+}
+
+
+bool clearConfirmed() {
+  return pathClear() && clearTiming && millis()-clearSince>=700;
+}
+
+
+void sensors() {
+  uint32_t now=millis();
+
+  if(now-lastSoil>=100) {
+    lastSoil=now;
+
+    long sum=0;
+
+    for(int i=0;i<8;i++) {
+      sum+=analogRead(SOIL);
+    }
+
+    soilRaw=sum/8;
+    soilCount++;
+
+    soilValid=soilRaw>30 && SOIL_DRY_RAW!=SOIL_WET_RAW;
+
+    float percent=100.0f*(soilRaw-SOIL_DRY_RAW)/
+                  (SOIL_WET_RAW-SOIL_DRY_RAW);
+
+    moisture=constrain((int)percent,0,100);
+  }
+
+
+  if(now-lastDistance>=80) {
+    lastDistance=now;
+
+    digitalWrite(TRIG,LOW);
+    delayMicroseconds(2);
+
+    digitalWrite(TRIG,HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG,LOW);
+
+    unsigned long duration=pulseIn(ECHO,HIGH,25000);
+
+    if(duration>0) {
+      distanceCm=duration*0.0343f/2.0f;
+      haveEcho=true;
+      lastEcho=millis();
+    }
+    else {
+      distanceCm=-1;
+      haveEcho=false;
+    }
+
+    if(pathClear()) {
+      if(!clearTiming) {
+        clearTiming=true;
+        clearSince=millis();
+      }
+    }
+    else {
+      clearTiming=false;
+    }
+  }
+
+
+  // Read DHT only while wheels are stopped.
+  if(leftCommand==0 && rightCommand==0 && now-lastDht>=2500) {
+    lastDht=now;
+
+    humidity=dht.readHumidity();
+    temperature=dht.readTemperature();
+
+    if(isnan(temperature)||isnan(humidity)) {
+      Serial.println("DHT11 read failed; watering still uses soil sensor.");
+    }
+  }
+}
+
+
+bool pressed() {
+  bool raw=digitalRead(BUTTON);
+
+  if(raw!=buttonRaw) {
+    buttonRaw=raw;
+    buttonChanged=millis();
+  }
+
+  if(millis()-buttonChanged>=40 && buttonStable!=raw) {
+    buttonStable=raw;
+    return raw==LOW;
+  }
+
+  return false;
+}
+
+
+void status() {
+  Serial.printf(
+    "[%lu] %s | soilRaw=%d moisture=%d%% soil=%s | distance=%.1fcm echo=%s | T=%.1fC H=%.1f%% | pump=%s motors=%d,%d\n",
+    millis(),stateName(),soilRaw,moisture,
+    soilValid ? "OK" : "INVALID",
+    distanceCm,echoFresh() ? "OK" : "INVALID",
+    temperature,humidity,
+    pump ? "ON" : "OFF",
+    leftCommand,rightCommand
+  );
+}
+
+
+void setup() {
+  pinMode(RELAY,OUTPUT);
+  digitalWrite(RELAY,LOW);
+
+  pinMode(ENA,OUTPUT);
+  pinMode(ENB,OUTPUT);
+
+  digitalWrite(ENA,LOW);
+  digitalWrite(ENB,LOW);
+
+  for(int pin : {IN1,IN2,IN3,IN4}) {
+    pinMode(pin,OUTPUT);
+    digitalWrite(pin,LOW);
+  }
+
+  pinMode(TRIG,OUTPUT);
+  digitalWrite(TRIG,LOW);
+
+  pinMode(ECHO,INPUT);
+  pinMode(BUTTON,INPUT_PULLUP);
+  pinMode(SOIL,INPUT);
+  pinMode(buzzer,OUTPUT);
+
+  analogReadResolution(12);
+
+  Serial.begin(115200);
+  dht.begin();
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 3
+  bool a=ledcAttach(ENA,1000,8);
+  bool b=ledcAttach(ENB,1000,8);
+
+  pwmReady=a && b;
+#else
+  ledcSetup(0,1000,8);
+  ledcSetup(1,1000,8);
+
+  ledcAttachPin(ENA,0);
+  ledcAttachPin(ENB,1);
+
+  pwmReady=true;
+#endif
+
+  Serial.println("\nSMART PLANT ROBOT | Serial 115200");
+
+  Serial.println(
+    "Commands: c=check soil, x=emergency stop, r=restart 15s sequence, s=status, h=help"
+  );
+
+  Serial.println(
+    "Calibrate dry/wet raw readings and TURN_180_MS before use."
+  );
+
+  enter(
+    pwmReady ? BOOT_WAIT : FAULT,
+    pwmReady ? "Waiting 15 seconds" : "PWM initialization failed"
+  );
+}
+
+
+void loop() {
+  bool check=pressed();
+
+  while(Serial.available()) {
+    char c=Serial.read();
+
+    if(c=='x'||c=='X') {
+      enter(FAULT,"Operator emergency stop; r to restart");
+      check=false;
+    }
+
+    if(c=='r'||c=='R') {
+      if(pwmReady) {
+        enter(BOOT_WAIT,"Operator restart; waiting 15 seconds");
+      }
+    }
+
+    if(c=='c'||c=='C') {
+      check=true;
+    }
+
+    if(c=='s'||c=='S') {
+      status();
+    }
+
+    if(c=='h'||c=='H') {
+      Serial.println(
+        "c: check soil while WAIT_SOIL; x: stop; r: restart; s: status"
+      );
+    }
+  }
+
+
+  sensors();
+
+  uint32_t elapsed=millis()-stateSince;
+
+  if(check && state!=WAIT_SOIL) {
+    Serial.println("Soil-check ignored: wait for WAIT_SOIL.");
+  }
+
+
+  switch(state) {
+
+    case BOOT_WAIT:
+      if(elapsed>=BOOT_MS) {
+        if(clearConfirmed()) {
+          enter(MOVING,"Startup finished; path clear");
+        }
+        else {
+          enter(OBSTACLE_WAIT,"Startup finished; obstacle or invalid echo");
+        }
+      }
+      break;
+
+
+    case MOVING:
+      if(!echoFresh() || distanceCm<=OBSTACLE_CM) {
+        enter(OBSTACLE_WAIT,"Obstacle or ultrasonic timeout; waiting 10 seconds");
+      }
+      break;
+
+
+    case OBSTACLE_WAIT:
+      if(elapsed>=OBSTACLE_WAIT_MS) {
+        if(clearConfirmed()) {
+          enter(MOVING,"Obstacle removed");
+        }
+        else {
+          enter(WAIT_SOIL,"Insert probe, position pipe, press button or send c");
+        }
+      }
+      break;
+
+
+    case WAIT_SOIL:
+      digitalWrite(buzzer,HIGH);
+      delay(500);
+      digitalWrite(buzzer,LOW);
+
+      if(check) {
+        enter(SOIL_SETTLE,"Soil check authorized; sampling for 2 seconds");
+      }
+      else if(clearConfirmed()) {
+        enter(MOVING,"Front clear; resuming");
+      }
+      break;
+
+
+    case SOIL_SETTLE:
+      if(elapsed>=2000 && soilCount>0) {
+        if(!soilValid) {
+          enter(FAULT,"Invalid soil reading; inspect wiring and calibration");
+        }
+        else if(moisture<=DRY_PERCENT) {
+          enter(WATERING,"Dry soil; pump started");
+        }
+        else {
+          enter(DEPARTURE_WAIT,"Soil does not need watering; remove probe/pipe within 5 seconds");
+        }
+      }
+      break;
+
+
+    case WATERING:
+      if(!soilValid) {
+        enter(FAULT,"Soil reading invalid during watering; pump stopped");
+      }
+      else if(elapsed>=MAX_PUMP_MS) {
+        enter(FAULT,"Maximum pump time reached; pump stopped; r to restart");
+      }
+      else if(moisture>=WET_PERCENT) {
+        if(!wetTiming) {
+          wetTiming=true;
+          wetSince=millis();
+        }
+
+        if(millis()-wetSince>=WET_CONFIRM_MS) {
+          digitalWrite(buzzer,HIGH);
+          delay(500);
+
+          digitalWrite(buzzer,LOW);
+          delay(500);
+
+          digitalWrite(buzzer,HIGH);
+          delay(500);
+
+          digitalWrite(buzzer,LOW);
+
+          enter(DEPARTURE_WAIT,"Wet soil confirmed; remove probe/pipe within 5 seconds");
+        }
+      }
+      else {
+        wetTiming=false;
+      }
+      break;
+
+
+    case DEPARTURE_WAIT:
+      if(elapsed>=DEPARTURE_MS) {
+        enter(EXIT_MOVE,"Reverse for 3 seconds after watering");
+      }
+      break;
+
+
+    case TURNING:
+      if(elapsed>=TURN_180_MS) {
+        enter(TURN_SETTLE,"Turn finished; wheels stopped for 300ms");
+      }
+      break;
+
+
+    case TURN_SETTLE:
+      if(elapsed>=300) {
+        if(!REVERSE_AFTER_TURN &&
+           (!echoFresh() || distanceCm<=OBSTACLE_CM)) {
+          enter(STOPPED,"Exit direction blocked");
+        }
+        else {
+          enter(
+            EXIT_MOVE,
+            REVERSE_AFTER_TURN
+              ? "Reverse for 3 seconds; rear is unsensed"
+              : "Forward for 3 seconds"
+          );
+        }
+      }
+      break;
+
+
+    case EXIT_MOVE:
+      if(!REVERSE_AFTER_TURN &&
+         (!echoFresh() || distanceCm<=OBSTACLE_CM)) {
+        enter(STOPPED,"Obstacle during forward exit");
+      }
+      else if(elapsed>=EXIT_MS) {
+        enter(STOPPED,"Exit completed; pausing before checking front");
+      }
+      break;
+
+
+    case STOPPED:
+      if(elapsed>=20000 && clearConfirmed()) {
+        enter(MOVING,"Front clear; resuming patrol");
+      }
+      break;
+
+
+    case FAULT:
+      break;
+  }
+
+
+  if(millis()-lastLog>=1000) {
+    lastLog=millis();
+    status();
+  }
+}
